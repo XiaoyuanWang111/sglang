@@ -70,6 +70,27 @@ class TestGemm(CustomTestCase):
         torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
         torch.testing.assert_close(ref, out2, atol=atol, rtol=rtol)
 
+    @parametrize(M=[65, 257], N=[16, 32 * 13 + 16], has_bias=[False, True])
+    def test_bf16_gemm_k_tiled(self, M, N, has_bias):
+        # K > 8192 and M > 64 take the K-tiled path (K tail of 32, strided mat1).
+        # A local generator keeps the random inputs of later tests unchanged.
+        K = 32 * 257
+        g = torch.Generator().manual_seed(1234)
+        mat1 = torch.randn(M, K + 64, dtype=torch.bfloat16, generator=g)[:, :K]
+        mat2 = torch.randn(N, K, dtype=torch.bfloat16, generator=g)
+        bias = torch.randn(N, dtype=torch.float32, generator=g) if has_bias else None
+
+        ref = torch.matmul(mat1.float(), mat2.float().t())
+        if has_bias:
+            ref.add_(bias.bfloat16())
+        ref = ref.bfloat16()
+
+        packed_mat2 = torch.ops.sgl_kernel.convert_weight_packed(mat2)
+        out = torch.ops.sgl_kernel.weight_packed_linear(mat1, packed_mat2, bias, True)
+
+        atol = rtol = precision[ref.dtype]
+        torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
+
     @parametrize(
         M=[1, 8, 32, 1024],
         N=[12, 1],

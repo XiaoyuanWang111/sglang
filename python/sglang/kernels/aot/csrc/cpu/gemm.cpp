@@ -389,6 +389,115 @@ void tinygemm_kernel(
   // TODO : add intrinsic path
 }
 
+// returns {block_size_k, cache_blocks_mb}; block_size_k == K means no K tiling
+template <typename scalar_t>
+inline std::tuple<int64_t, int64_t> get_k_tiling(int64_t K) {
+  constexpr int64_t BLOCK_M = block_size_m();
+  constexpr int64_t BLOCK_N = block_size_n();
+  // a multiple of TILE_K: tiles off that grid changed outputs by 1 ulp against the whole-K path;
+  // picked by measurement on one 4-core Xeon with 2MB L2 per core
+  constexpr int64_t BLOCK_K_TILE = 32 * TILE_K;
+
+  // keep the whole K if K is not a multiple of TILE_K (convert_weight_packed rejects such K), or while loop_2d
+  // fits 2 or more whole-K B panels in its L2 share (K <= 8192 for bfloat16): K tiling was not reliably faster there
+  if (K % TILE_K != 0 || get_cache_blocks<scalar_t>(BLOCK_N * K) >= 2) {
+    return {K, 1};
+  }
+
+  // the A tiles of an M chunk and the float32 accumulators of their N group take a second L2 share
+  const int64_t cache_blocks_nb = get_cache_blocks<scalar_t>(BLOCK_N * BLOCK_K_TILE);
+  const int64_t acc_size = cache_blocks_nb * BLOCK_M * BLOCK_N * sizeof(float) / sizeof(scalar_t);
+  return {BLOCK_K_TILE, get_cache_blocks<scalar_t>(BLOCK_M * BLOCK_K_TILE + acc_size)};
+}
+
+// brgemm path that accumulates each output block in float32 across K tiles (add_C), so that the B tiles
+// of an N group are reused from L2 across the M blocks of a chunk.
+template <typename scalar_t>
+void weight_packed_linear_ktile_kernel_impl(
+    scalar_t* __restrict__ out,
+    const scalar_t* __restrict__ mat1,
+    const scalar_t* __restrict__ mat2,
+    const float* __restrict__ bias,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int64_t mat1_strideM,
+    int64_t out_strideM,
+    int64_t block_size_k,
+    int64_t cache_blocks_mb) {
+  constexpr int64_t BLOCK_M = block_size_m();
+  constexpr int64_t BLOCK_N = block_size_n();
+  const int64_t MB = div_up(M, BLOCK_M);
+  const int64_t NB = div_up(N, BLOCK_N);
+  const int64_t cache_blocks_nb = get_cache_blocks<scalar_t>(BLOCK_N * block_size_k);
+
+  // float32 accumulators per thread: [cache_blocks_mb, cache_blocks_nb, BLOCK_M, BLOCK_N]
+  int num_threads = at::get_num_threads();
+  const int64_t size_per_thread = cache_blocks_mb * cache_blocks_nb * BLOCK_M * BLOCK_N;
+  auto buffer = at::empty({num_threads, size_per_thread}, at::kFloat);
+  float* __restrict__ buffer_data = buffer.data_ptr<float>();
+
+  AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
+    parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
+      int tid = get_thread_num();
+      float* __restrict__ Ctmp = buffer_data + tid * size_per_thread;
+
+      // loop order: [NB / cache_blocks_nb, MB / cache_blocks_mb, K / block_size_k, cache_blocks_mb, cache_blocks_nb]
+      for (int64_t nbb = nb0; nbb < nb1; nbb += cache_blocks_nb) {
+        const int64_t nbe = std::min(nbb + cache_blocks_nb, nb1);
+        for (int64_t mbb = mb0; mbb < mb1; mbb += cache_blocks_mb) {
+          const int64_t mbe = std::min(mbb + cache_blocks_mb, mb1);
+
+          for (int64_t k = 0; k < K; k += block_size_k) {
+            const int64_t kb_size = std::min(block_size_k, K - k);
+            for (int64_t mb = mbb; mb < mbe; ++mb) {
+              int64_t mb_start = mb * BLOCK_M;
+              int64_t mb_size = std::min(M - mb_start, BLOCK_M);
+              for (int64_t nb = nbb; nb < nbe; ++nb) {
+                int64_t nb_start = nb * BLOCK_N;
+                int64_t nb_size = std::min(N - nb_start, BLOCK_N);
+                // B block is vnni packed as [K / 2, nb_size, 2], so k rows start at k * nb_size
+                at::native::cpublas::brgemm(
+                    /*     M */ mb_size,
+                    /*     N */ nb_size,
+                    /*     K */ kb_size,
+                    /*   lda */ mat1_strideM,
+                    /*   ldb */ nb_size,
+                    /*   ldc */ BLOCK_N,
+                    /* add_C */ k != 0,
+                    /*     A */ mat1 + mb_start * mat1_strideM + k,
+                    /*     B */ mat2 + nb_start * K + k * nb_size,
+                    /*     C */ Ctmp + ((mb - mbb) * cache_blocks_nb + nb - nbb) * BLOCK_M * BLOCK_N);
+              }
+            }
+          }
+
+          // copy from Ctmp to out
+          for (int64_t mb = mbb; mb < mbe; ++mb) {
+            int64_t mb_start = mb * BLOCK_M;
+            int64_t mb_size = std::min(M - mb_start, BLOCK_M);
+            for (int64_t nb = nbb; nb < nbe; ++nb) {
+              int64_t nb_start = nb * BLOCK_N;
+              int64_t nb_size = std::min(N - nb_start, BLOCK_N);
+              const float* C_block = Ctmp + ((mb - mbb) * cache_blocks_nb + nb - nbb) * BLOCK_M * BLOCK_N;
+              for (int64_t m = 0; m < mb_size; ++m) {
+                scalar_t* C = out + (mb_start + m) * out_strideM + nb_start;
+                if constexpr (has_bias) {
+                  copy_add_stub(C, C_block + m * BLOCK_N, bias + nb_start, nb_size);
+                } else {
+                  copy_stub(C, C_block + m * BLOCK_N, nb_size);
+                }
+              }
+            }
+          }
+        }
+      }
+
+      at::native::cpublas::brgemm_release();
+    });
+  });
+}
+
 template <typename scalar_t>
 void weight_packed_linear_kernel_impl(
     scalar_t* __restrict__ out,
@@ -406,6 +515,18 @@ void weight_packed_linear_kernel_impl(
   const int64_t NB = div_up(N, BLOCK_N);
 
   const bool use_brgemm = can_use_brgemm<scalar_t>(M);
+
+  // K tiling is measured for bfloat16 only; with fewer than 3 M blocks to reuse each B tile it measured slower
+  if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
+    if (use_brgemm && MB >= 3) {
+      auto [block_size_k, cache_blocks_mb] = get_k_tiling<scalar_t>(K);
+      if (block_size_k < K) {
+        weight_packed_linear_ktile_kernel_impl<scalar_t>(
+            out, mat1, mat2, bias, M, N, K, mat1_strideM, out_strideM, block_size_k, cache_blocks_mb);
+        return;
+      }
+    }
+  }
 
   // parallel on [MB, NB]
   AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
