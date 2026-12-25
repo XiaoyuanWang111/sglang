@@ -373,6 +373,10 @@ def _sm100_mha_backend(model_config) -> str:
     # trtllm_mha requires equal K/V row widths; fa4 carries v_head_dim through.
     if model_config.has_asymmetric_kv:
         return "fa4"
+    # trtllm-gen has no argument for the cap, so it would be dropped silently.
+    if model_config.has_attn_logit_cap:
+        logger.info("trtllm-gen cannot cap attention logits; using triton.")
+        return "triton"
     if trtllm_gen_mha_serves_head_dims(model_config):
         return "trtllm_mha"
     backend = "fa4" if fa4_sm100_serves_head_dims(model_config) else "triton"
@@ -412,7 +416,8 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
         1.1 We will turn on FA3 on hopper unless user use spec decode with topk > 1 or page_size > 1.
         1.2 Use trtllm_mha for SM100/SM103 (Blackwell B200/GB200/B300) excluding spec with topk > 1,
            when trtllm-gen ships kernels for the model's head dims. Otherwise use fa4 if it
-           supports them (and for asymmetric K/V), else triton.
+           supports them (and for asymmetric K/V), else triton. Models that cap attention
+           logits (Gemma 2, Grok) also use triton.
            Note: trtllm_mha does not support SM120, which will fall back to flashinfer.
         1.3 In other cases, we will use flashinfer if available and its FA2 prefill
             handles the model's head dims, otherwise use triton.

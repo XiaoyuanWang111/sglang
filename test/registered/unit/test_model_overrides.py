@@ -29,7 +29,7 @@ from sglang.srt.arg_groups.overrides import (
     validate_declarations,
 )
 from sglang.srt.configs.minicpm import MiniCPMHybridConfig
-from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.configs.model_config import AttentionArch, ModelConfig
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import (
@@ -2559,6 +2559,7 @@ def _sm100_head_dim_model_config(head_dim, v_head_dim=None, *, swa_head_dim=None
         swa_v_head_dim=swa_head_dim,
         has_asymmetric_kv=head_dim != v_head_dim,
         has_attention_sinks=False,
+        has_attn_logit_cap=False,
     )
 
 
@@ -2617,6 +2618,30 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
 
     def test_asymmetric_kv_still_uses_fa4(self):
         self.assertEqual(self._default(_sm100_head_dim_model_config(192, 128)), "fa4")
+
+    def test_models_that_cap_attention_logits_use_triton(self):
+        """trtllm-gen has no argument for the cap, so it would be dropped silently."""
+        gemma2 = {"architectures": ["Gemma2ForCausalLM"], "model_type": "gemma2"}
+        grok = {
+            "architectures": ["Grok1ForCausalLM"],
+            "model_type": "git",
+            "hidden_size": 8192,
+            "num_attention_heads": 64,
+            "num_hidden_layers": 2,
+            "max_position_embeddings": 8192,
+            "vocab_size": 128,
+        }
+        cases = (
+            ("Gemma 2", {**gemma2, "attn_logit_softcapping": 50.0}, "triton"),
+            ("no cap", {**gemma2, "attn_logit_softcapping": None}, "trtllm_mha"),
+            ("Grok", {**grok, "attn_logit_softcapping": 30.0}, "triton"),
+            ("Grok with the cap of grok.py", grok, "triton"),
+        )
+        for label, config, expected in cases:
+            with self.subTest(label), tempfile.TemporaryDirectory() as path:
+                with open(os.path.join(path, "config.json"), "w") as f:
+                    json.dump({**config, "head_dim": 128}, f)
+                self.assertEqual(self._default(ModelConfig(path)), expected)
 
 
 class TestStep5Overrides(CustomTestCase):

@@ -1832,6 +1832,16 @@ class ModelConfig:
             self.head_dim != self.v_head_dim or self.swa_head_dim != self.swa_v_head_dim
         )
 
+    @property
+    def has_attn_logit_cap(self) -> bool:
+        """Whether attention scores are capped before the softmax (Gemma 2, Grok)."""
+        cap = getattr(self.hf_text_config, "attn_logit_softcapping", None)
+        if cap is None:
+            # grok.py applies a cap of 30 when the config does not name one.
+            archs = self.hf_config.architectures or []
+            return any(arch.startswith("Grok1") for arch in archs)
+        return cap > 0
+
     def _detect_attention_sinks(self) -> bool:
         """Check whether the model uses learned attention sinks.
 
